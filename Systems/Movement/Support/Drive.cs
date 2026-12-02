@@ -12,7 +12,9 @@ namespace Mech.Server.Systems.Movement;
 public static class Drive
 {
     /// <summary>How close a walking hull wants to come to its way point before it
-    /// counts as reached (`nav` step, metres).</summary>
+    /// counts as reached (`nav` step, metres).  A way point that stands beside a
+    /// house allows less (`Nav.add`): the figure here is the lookahead of a hull on
+    /// the open lane, where the line past a way point is the line to it.</summary>
     public const float LEGS_ARRIVE = 55.0f;
 
     // the fan a walking hull tries when the step ahead of it is blocked: straight
@@ -61,10 +63,43 @@ public static class Drive
         {
             ax = r.nav_x;
             az = r.nav_z;
+            // a bare point is a way point too, and it has an acceptance radius: a
+            // mission that waits for a point must not have to infer arrival from
+            // "there is no route" (`Systems/AI/Nav/AiNavigate.cs`)
+            float bx = ax - r.pos.x, bz = az - r.pos.z;
+            if (bx * bx + bz * bz <= radius * radius)
+                note(world, r, -1, 0, ax, az, skipped: false);
             return;
         }
+        int was = r.path_i;
         r.path_i = Nav.advance(route, r.path_i, r.pos.x, r.pos.z, radius);
+        if (r.path_i != was)
+        {
+            // the last point the cursor passed is the one that was reached - or
+            // dropped: `Nav.advance` also steps over a point the hull has been
+            // shoved past, and that is a route fact, not an arrival
+            int k = Math.Min(r.path_i - 1, route.pts.Count - 1);
+            var (wx, wz) = Nav.at(route, k);
+            float d = MathUtil.dist2d(r.pos.x, r.pos.z, wx, wz);
+            float rad = Nav.arrive(route, k) is float own ? MathF.Min(radius, own) : radius;
+            note(world, r, r.nav_route, k, wx, wz, skipped: d > rad);
+        }
         (ax, az) = Nav.at(route, r.path_i);
+    }
+
+    /// <summary>Record this tick's answer for the mission: the way point the driver
+    /// really reached, which route it belongs to, and whether it was reached or only
+    /// left behind.  The mission layer reads it and clears it
+    /// (`Systems/AI/Nav/AiNavigate.cs`), so one arrival is consumed once.</summary>
+    private static void note(World world, MoveRow r, int route, int leg,
+                             float x, float z, bool skipped)
+    {
+        var e = world.ecs;
+        e.iv("arr_route")[r.eid] = route;
+        e.iv("arr_leg")[r.eid] = leg;
+        e.fv("arr_x")[r.eid] = x;
+        e.fv("arr_z")[r.eid] = z;
+        e.uv("arr_skip")[r.eid] = skipped ? (byte)1 : (byte)0;
     }
 
     /// <summary>Walk a hull at its intent: the command is the direction to the way
@@ -82,6 +117,15 @@ public static class Drive
         }
         speed = MathF.Min(speed, Defs.UNIT_DEFS[r.etype].speed);
         target(world, r, LEGS_ARRIVE, out float ax, out float az);
+        drive(world, r, ax, az, speed);
+    }
+
+    /// <summary>Walk a hull at a point it was already told to aim at.  The split from
+    /// `legs` exists for the one caller that picks its own aim point -
+    /// `Systems/Movement/Mech/CrewDrive.cs`, which weaves a crew's machine across the
+    /// approach - so that the obstacle fan and the ground rules stay in one place.</summary>
+    public static void drive(World world, MoveRow r, float ax, float az, float speed)
+    {
         float px = r.pos.x, pz = r.pos.z;
         float dx = ax - px, dz = az - pz;
         float d = MathF.Sqrt(dx * dx + dz * dz);

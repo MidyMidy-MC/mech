@@ -29,13 +29,15 @@ public void update(float dt) {
 
 跑完之后 tick 循环做广播，并把 `world.tick` 交给网络层；`broadcast` 不在 `World` 里。
 
-## 2. shared 段：`rearm` → `player_input` → `datalink`
+## 2. shared 段：`rearm` → `player_input` → `datalink` → `targeting` → `spacing`
 
 | 系统 | 为什么在前 |
 | --- | --- |
 | `Rearm.run` | 换装工时先走一秒，`work_remaining_time` 归零的那一刻**本 tick** 就装上 |
 | `PlayerInput.run` | 飞行员的意图写进组件（`sight_yaw`/`sight_pitch`、`vel_cmd`、`trigger`），后面所有人读它 |
-| `Datalink.run` | 玩家输入已落位；用 tick 起始网格重建车辆观察并集，AI 与快照同 tick 消费 |
+| `Datalink.run` | 玩家输入已落位；用 tick 起始网格重建两方的表，AI、快照与本段的两个决定同 tick 消费 |
+| `Targeting.run` | 表是本 tick 的，所以派谁去打谁是本 tick 的事：2 km 内、由近及远、一条接触最多两发 |
+| `Spacing.run` | 同上：没有目标的弹绕哪里，由本方的其余弹挤开之后定下来；制导律晚一步才读 `orbit_act` |
 
 `player_input` 在工时未归零时把移动与两个扳机位清零，所以"换装"是一次真的停火——它必须在
 `weapons` 之前，否则本 tick 已经打出去了。
@@ -54,10 +56,19 @@ Link.run   当前数据链方位写进低权重 tgt 轮盘
 Watch.run 注意力用上一 tick 的信念决定看哪儿    → gaze_state / gaze_cmd，并读四张方位轮盘
 Slew.hull  孔径按 150 °/s 把 gaze 的两格转过去  → gaze
 Sense     每机组一次瞭望，只在这个窗口里找      → ai_tgt（信念）与 target
-Front     车道的状态机                        → nav_route / nav_speed
-Raid      破袭队的规划与任务                   → ai_state / 路线
-Paths     跑不动了：面片导航网要一条绕行         → 在已有航点前插入 detour
-Engage{Mech,Vehicle,Foot}  炮：那台底盘唯一的扳机写者
+AiTaskFront / AiTaskRaid   策略：往队列里排任务        → ai_q_*（不改当前任务）
+AiSupplyPolicy            低弹 / 受损就锁定一次补给     → ai_supply_requested + 队列
+AiTaskQueue               退休已完成的任务、队头补位    → ai_task_*（当前任务槽）
+AiNavigate                驾驶员上一 tick 的到达 / 路线还在吗 → ai_task_flags
+AiPlan                    当前任务要的那条路线          → ai_route_id / ai_route_seq
+AiTaskExecute             推进阶段、写判定               → ai_task_phase / ai_task_flags
+AiSupply                  补给的四个阶段与计时           → work_remaining_time、补满
+AiObserve / AiManeuver    任务的关注方向 / 远距离机动姿态  → 轮盘权重 / ai_man_*
+AiMove                    机甲的移动姿态                 → nav_* / ai_state
+AiLane                    没有任务的机组（车、步兵）      → nav_* / ai_state
+Paths                     跑不动了：面片导航网要一条绕行   → 在已有航点前插入 detour（校验代次）
+AiFire / Engage{Vehicle,Foot}  炮：那台底盘唯一的扳机写者
+AiDisperse                巡飞弹：调用 Weapons.pull 的唯一 AI 入口
 Wander    平民
 ```
 
@@ -68,7 +79,12 @@ tick 转完，`Sense` 随后的扫描用的就是刚转到的方位。**火控�
 不参与那条链（[../product/systems/ai.md](../product/systems/ai.md) §1.4）。
 
 range 的块是 `Targets` + `Interceptor` + `Pipeline.range()`（同样的顺序，没有 Raid）；
-一个只打导弹的模式跑 `Pipeline.defence()`（只有 `sense` + `EngageMech`/`EngageVehicle`）。
+一个只打导弹的模式跑 `Pipeline.defence()`（只有 `sense` + `AiFire`/`EngageVehicle`）。
+
+任务段的顺序不可换：策略读的是上一 tick 的世界（`Waves` 写的城镇归属、驱动器写的到达记录），
+队列在策略之后才退休与补位（于是"这一段走完了"和"下一段开始"落在同一个 tick），规划在导航
+之后（导航先把"路线没了"标出来），执行在规划之后（同一个 tick 就能用上新路线），补给在最后
+（它要读本轮刚推进的阶段）。四个行为槽之后才轮到机器执行，所以同一 tick 的意图与扳机一起生效。
 
 **它必须排在整个共享段之前**：机组的速度意图和扳机要落在同一 tick 里被 `gunnery`、`weapons`、
 `movement` 消费掉，否则机组永远慢一帧开火、慢一帧起步。
@@ -110,6 +126,12 @@ Beams.run                激光：四个通道的跟踪与记忆
 Flights.Expire.run       电量与导线，在一切移动之前
 Flights.Arm.run          重新装填记录，清零本 tick 的飞行状态
 Flights.Ballistic.run    子弹：自己积一条抛物线
+Flights.SeekerStare.run  有锁的弹把观瞄头压在凝视点
+Flights.LoiterSearch.run 没有锁的游荡弹药扫地面
+Slew.round               观瞄头转到意图上
+Seeker.run               锁定与记忆：点名的那一台还在不在
+Acquire.run              攻顶弹：锥里重挑一台
+Recon.run                游荡弹药：扫到的车上报本方；目标消失处成为新盘旋中心
 Flights.Guidance.Top.run    攻顶：一条参考弧与末段 PN
 Flights.Guidance.Saclos.run 驾束：骑在激光线上
 Flights.Guidance.Loiter.run 游荡：保高 + 盘旋搜索 + 末段 PN
@@ -132,6 +154,7 @@ Impact.run
 | `Expire` | **在所有移动之前**：它数 `proj_age` / `proj_life`，打光电池或导线的弹在这里写一条 t=0 的接触（`HIT_EXPIRE` / `HIT_VANISH`）就站住不动了。它同时 `world.sweep.begin()`，开本 tick 的腿列表 |
 | `Arm` | 本 tick 唯一的归零点：给每一颗弹重新装填 `first_hit_record`（被 `Expire` 判死的弹保持它的接触，`first_hit_t <= 1`），把 `(proj_prev, pos)` 这条腿的起点写下来，并把有翼弹的 `acc` / `a_dir` / `a_want` 清零。因此十一个 pass 共享同一条判死规则（`Flights.flying`）。十一个 stage 的清单以这一段为准 |
 | `Ballistic` | 子弹没有气动外形，七列气动状态不在它的 archetype 里，所以它自己积那一步抛物线 |
+| `Seeker` / `Acquire` / `Recon` | 锁定先结算，制导律只读结果。三个 pass 按 tag 分工：`Seeker` 保持或走记忆（两种弹都走），`Acquire` 查 `top_attack`（自己重挑），`Recon` 查 `drone`（只上报，不挑） |
 | `Guidance.*` | 按制导 tag 一个 pass 一种律，没有 `proj_kind` 分支；无制导的火箭没有这一步，`a_dir` / `a_want` 恒为零。制导律只读锁定结果：`target` / `tgt_mem` / `tgt_vel` / `stare_ok` 由前面的 `Seeker` 一个 pass 定下来 |
 | `Airflow` / `AoA` | 读的都是**同一份 tick 前状态**：`vel` 没有被动过，所以四个力是"同刻求和"，而不是分四步各改一次 `vel`。中间量（`vhat` / `q` / `cl` / `nose`）落在组件里 |
 | `Lift` / `Drag` / `Thrust` / `Gravity` | 四个力 stage **只往 `acc` 里加**，彼此不读对方。顺序因此只决定浮点加法的结合，不是语义。两个推力 stage 不冲突：`Thrust` 问的是"点火窗口开了没有"，游荡弹药没有窗口（`ignite = burn = 0`），由 `Thrust.Commanded` 按速度误差开油门 |
