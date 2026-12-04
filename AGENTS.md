@@ -200,7 +200,12 @@ first_hit_ground/structures/units/fuse,   # 各弹道段遇到的对象（仅记
 impact,                             # 该记录的唯一读者；在此终结弹体
 blasts, mortality, economy, debris, # 伤害链，按此顺序
 mode post-systems               # battle：波次
+commit                          # 判死的实体在此落地（不是系统）
 ```
+
+每个 system 之后是一条边界（`ecs.end_pass()`）：那个 system 创建的实体从这一刻起是活的，
+下面是系统就能查询到——一颗弹在 `weapons` 里出管，在同一 tick 的飞行块里飞出去。删除仍只在
+tick 末尾落地，所以行集在一个 tick 内只长不缩。
 
 客户端为四层单向依赖，由 `frontend/scripts/depgraph.mjs` 检查：
 `core -> net/map/audio/render/input -> scene/hud/fx -> app`。
@@ -218,6 +223,7 @@ mode post-systems               # battle：波次
 | `gaze`、`gaze_cmd` | `Sight.Slew` 写前者，意图系统（`AI/Watch`、`Flights/Look`）写后者 | 观瞄头指向哪里、被要求指向哪里；两格成对写入，读者永不见到半次转向 |
 | `yaw`、`pitch` | `Gunnery` | 已瞄准的火炮；车体与炮臂随视线转动 |
 | `hp` | `Combat.apply`（及 `Shop` 的维修） | 任何系统均可读，但以其所在 tick 阶段为准 |
+| `should_be_deleted` | `ECS.mark_deleted` | 本 tick 已判死、行还在；`commit` 收走。读者照常结算它 |
 | `first_hit_record` | 各飞行系统（重新置位）与各碰撞系统（`if t < first_hit_t`） | 仅 `Impact` 读取 |
 | `ai_task_*` / `ai_q_*` | `Tasks/`（策略入队、`AiTaskQueue` 弹队、`AiTaskExecute` 推进、`AiSupply` 推进补给） | 机甲的任务与队列；决策全部在组件里，不按 eid 建表 |
 | `arr_*` | 驱动器（`Drive` 的到达记录），`AiNavigate` 读后清除 | 本 tick 真实走到的路点；跳过（`arr_skip`）不算到达 |

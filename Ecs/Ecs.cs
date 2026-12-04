@@ -481,24 +481,29 @@ public sealed class U16View : View
     }
 }
 
+/// <summary>The store: archetypes, ids and the id -> row tables.
+///
+/// An id is minted by a counter and never handed out twice, so a live id names one
+/// entity for as long as the store exists.  The store is therefore per round: a match
+/// ends by replacing it (`World.reset_match`), which starts the next round's ids at the
+/// bottom again.</summary>
 public sealed class ECS
 {
     public const int GROW = 256;        // first size of the id -> location tables
 
     private readonly Dictionary<string, Spec> _specs = new();
     public readonly List<Archetype> archetypes = new();
-    private readonly Dictionary<string, Archetype> _by_key = new();
+    /// <summary>Archetypes by component set.  The key is the sorted name array itself,
+    /// compared element by element, so a spawn allocates one buffer and no joined
+    /// string.</summary>
+    private readonly Dictionary<string[], Archetype> _by_key = new(ArrayKey.Instance);
     private readonly Dictionary<string, View> _views = new();
-    private readonly Stack<int> _free = new();
 
     public bool[] alive = Array.Empty<bool>();
     public int[] _arch = Array.Empty<int>();
     public int[] _row = Array.Empty<int>();
     public int _high;
     public int _gen;
-    /// <summary>Ids destroyed since the last `clear_destroyed` (the id a corpse
-    /// just left may be reused at once - this is how a system sees the list).</summary>
-    public readonly List<int> destroyed = new();
 
     private readonly List<Archetype> _match = new();   // query()'s per-call match set
     private int[] _stamp = Array.Empty<int>();
@@ -561,53 +566,223 @@ public sealed class ECS
     }
 
     // -- entity lifecycle -------------------------------------------------
-    /// <summary>Spawn an entity owning exactly `comps`.  This is the only place a
-    /// component set is decided.</summary>
-    public int create(IEnumerable<string> comps)
+    /// <summary>The engine's own component: 1 between `mark_deleted` and the commit
+    /// that reaps the row.  Every entity owns it, because `create` appends it to
+    /// every component set (`Ecs/Components.cs`).</summary>
+    public const string FLAG = "should_be_deleted";
+
+    /// <summary>One queued creation: the id minted for it, the archetype it will land
+    /// in, and what to write into the row once it exists.  A struct in a plain list,
+    /// so the queue itself never allocates - only `init` does.</summary>
+    private struct Spawn
     {
-        var key = comps.Distinct().OrderBy(x => x, StringComparer.Ordinal).ToArray();
-        if (!_by_key.TryGetValue(KeyOf(key), out var arch))
+        public int eid;
+        public Archetype arch;
+        public Action<int>? init;
+    }
+
+    /// <summary>Creations waiting for the next pass boundary (`end_pass`), or for the
+    /// tick's `commit` when no pass is running.</summary>
+    private readonly List<Spawn> _spawns = new();
+    /// <summary>Flags set and not yet reaped.  A count, not a table: the
+    /// `should_be_deleted` column is the queue (`commit` sweeps it).</summary>
+    private int _marked;
+
+    /// <summary>Queue an entity owning exactly `comps`.  This is the only place a
+    /// component set is decided.
+    ///
+    /// The id is minted now, so the caller can store it in a component or in a
+    /// table keyed by id, but the entity does not exist yet: it has no row in any
+    /// archetype, `alive` is false, and every query and every `View` read answers as
+    /// if it were not there.  `end_pass` (the end of the pass that made it) or
+    /// `commit` (the end of the tick) is what makes it real, and `init` is where its
+    /// columns are written.</summary>
+    public int create(IEnumerable<string> comps, Action<int>? init = null)
+    {
+        var key = Key(comps);
+        if (!_by_key.TryGetValue(key, out var arch))
         {
             foreach (var name in key)
                 if (!_specs.ContainsKey(name))
                     throw new KeyNotFoundException($"unknown component '{name}'");
             arch = new Archetype(this, archetypes.Count, key, _specs);
             archetypes.Add(arch);
-            _by_key[KeyOf(key)] = arch;
+            _by_key[key] = arch;
             _gen += 1;
         }
         int eid = _alloc();
-        _arch[eid] = arch.index;
-        _row[eid] = arch.add(eid, _specs);
-        alive[eid] = true;
+        _arch[eid] = -1;
+        alive[eid] = false;
+        _spawns.Add(new Spawn { eid = eid, arch = arch, init = init });
         return eid;
     }
 
     public int create(params string[] comps) => create((IEnumerable<string>)comps);
 
-    private static string KeyOf(string[] key) => string.Join('\u0001', key);
-
-    public void destroy(int eid)
+    /// <summary>`comps` plus the engine's flag, deduplicated and sorted: the name list
+    /// an archetype is keyed by.  One buffer, sorted in place - this runs once per
+    /// spawn, so it does not go through `Linq`.</summary>
+    private static string[] Key(IEnumerable<string> comps)
     {
-        if (eid < 0 || eid >= _high || !alive[eid]) return;
-        int ai = _arch[eid];
-        if (ai >= 0)
+        string[] key;
+        if (comps is ICollection<string> c)
         {
-            var arch = archetypes[ai];
-            int row = _row[eid];
-            int moved = arch.swap_remove(row);
-            if (moved >= 0) _row[moved] = row;
-            _arch[eid] = -1;
+            key = new string[c.Count + 1];
+            c.CopyTo(key, 0);
         }
-        alive[eid] = false;
-        _row[eid] = 0;
-        _free.Push(eid);
-        destroyed.Add(eid);
+        else
+        {
+            var tmp = new List<string>(comps);
+            key = new string[tmp.Count + 1];
+            tmp.CopyTo(key);
+        }
+        key[^1] = FLAG;
+        Array.Sort(key, StringComparer.Ordinal);
+        int w = 1;
+        for (int r = 1; r < key.Length; r++)
+        {
+            if (key[r] == key[w - 1]) continue;       // a tag the type and the mission both name
+            key[w++] = key[r];
+        }
+        if (w < key.Length) Array.Resize(ref key, w);
+        return key;
     }
 
+    /// <summary>Structural equality for the archetype key: same names, same order.</summary>
+    private sealed class ArrayKey : IEqualityComparer<string[]>
+    {
+        public static readonly ArrayKey Instance = new();
+
+        public bool Equals(string[]? a, string[]? b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a is null || b is null || a.Length != b.Length) return false;
+            for (int k = 0; k < a.Length; k++)
+                if (!string.Equals(a[k], b[k], StringComparison.Ordinal)) return false;
+            return true;
+        }
+
+        public int GetHashCode(string[] a)
+        {
+            var hash = new HashCode();
+            foreach (var name in a) hash.Add(name, StringComparer.Ordinal);
+            return hash.ToHashCode();
+        }
+    }
+
+    /// <summary>Flag an entity for reaping at the end of the tick.  It stays alive -
+    /// every query still returns it, every reader still settles it - until `commit`
+    /// removes the row.  Idempotent: a second call on the same entity does nothing.</summary>
+    public void mark_deleted(int eid)
+    {
+        if (eid < 0 || eid >= _high || !alive[eid]) return;
+        var flag = archetypes[_arch[eid]].u8(FLAG);
+        int row = _row[eid];
+        if (flag[row] != 0) return;
+        flag[row] = 1;
+        _marked += 1;
+    }
+
+    /// <summary>True between `mark_deleted` and the commit that reaps the row: "this
+    /// entity is already judged dead".  The flag column is the set; this is the door to
+    /// one row of it.</summary>
+    public bool is_marked(int eid)
+    {
+        if (eid < 0 || eid >= _high || !alive[eid]) return false;
+        return archetypes[_arch[eid]].u8(FLAG)[_row[eid]] != 0;
+    }
+
+    /// <summary>Make this tick's creations real and reap what was flagged for deletion,
+    /// in that order.  Deletion happens here and nowhere else, which is what lets every
+    /// pass hold a row set for the whole tick; creation is laid down by `end_pass` too,
+    /// so a pass sees what the passes above it made.
+    ///
+    /// Called at the end of `World.update`; setup code outside a tick (a mode's
+    /// build, a harness scene) calls it once when it is done spawning.</summary>
+    public void commit()
+    {
+        // 1) reaping: the flag column *is* the queue, so this is one byte per row of
+        //    every archetype and no table to keep in step with it.  `swap_remove` moves
+        //    a row here and nowhere else.
+        if (_marked > 0)
+        {
+            for (int k = 0; k < archetypes.Count; k++)
+            {
+                var arch = archetypes[k];
+                var flag = arch.u8(FLAG);
+                int row = 0;
+                while (row < arch.n)
+                {
+                    if (flag[row] == 0) { row += 1; continue; }
+                    int eid = arch.ids[row];
+                    int moved = arch.swap_remove(row);
+                    if (moved >= 0) _row[moved] = row;
+                    _arch[eid] = -1;
+                    _row[eid] = 0;
+                    alive[eid] = false;
+                    _marked -= 1;
+                    // no advance: the row that moved into the hole is tested next
+                }
+            }
+        }
+        // 2) creation, in the order it was queued, each row written by its own init.
+        //    A pass boundary has already laid down everything the passes above queued;
+        //    this is the tail - what the last pass created, and what was created with no
+        //    pass running at all (setup code, the console)
+        _land();
+    }
+
+    /// <summary>The pass that has just run is over: everything it created is real here,
+    /// so the passes below it in the tick see it.  A round is the case that matters -
+    /// fired at the muzzle, it takes its first metre from the flights below the weapons
+    /// pass on the tick it is fired - and it costs the same to let every creation of the
+    /// pass land here.
+    ///
+    /// Deletion still waits for `commit`, so a pass only ever grows the row set: no
+    /// `Group` or `Columns` walks a row that a later pass reaped.</summary>
+    public void end_pass() => _land();
+
+    /// <summary>Lay the creation queue down and empty it: `Archetype.add` the row, mark
+    /// it alive, and run the caller's `init` once the row is there.</summary>
+    private void _land()
+    {
+        for (int k = 0; k < _spawns.Count; k++)
+        {
+            var s = _spawns[k];
+            _arch[s.eid] = s.arch.index;
+            _row[s.eid] = s.arch.add(s.eid, _specs);
+            alive[s.eid] = true;
+            s.init?.Invoke(s.eid);
+        }
+        _spawns.Clear();
+    }
+
+    /// <summary>True when a creation is queued and not yet committed; the store is
+    /// only consistent between ticks after `commit`.</summary>
+    public bool pending => _spawns.Count > 0 || _marked > 0;
+
+    /// <summary>Create an entity on the spot: `create` plus a `commit`, for setup code
+    /// that writes the row straight away (a harness scene, a mode's build).  A system
+    /// inside a tick queues and lets the tick's commit do the work.</summary>
+    public int create_now(IEnumerable<string> comps)
+    {
+        int eid = create(comps);
+        commit();
+        return eid;
+    }
+
+    /// <summary>Delete an entity on the spot: `mark_deleted` plus a `commit`.  This is
+    /// for setup code that builds and tears down scenes outside the tick loop; a
+    /// system inside a tick flags and lets the tick's commit do the work.</summary>
+    public void delete_now(int eid)
+    {
+        mark_deleted(eid);
+        commit();
+    }
+
+    /// <summary>The next id: one past the last, never an id that has lived before.</summary>
     private int _alloc()
     {
-        if (_free.Count > 0) return _free.Pop();     // LIFO: the id a corpse just left
         int eid = _high;
         if (eid >= alive.Length) _grow(Math.Max(GROW, alive.Length * 2));
         _high = eid + 1;
@@ -799,6 +974,9 @@ public sealed class ECS
     /// value comparison would not, like a row pointing past a buffer.</summary>
     public void validate()
     {
+        if (pending)
+            throw new InvalidOperationException(
+                $"uncommitted lifecycle: {_spawns.Count} creation(s), {_marked} deletion(s)");
         var aliveIds = query();
         foreach (var eid in aliveIds)
         {
@@ -810,6 +988,8 @@ public sealed class ECS
                 throw new InvalidOperationException($"entity {eid}: row {row} outside {arch.n}");
             if (arch.ids[row] != eid)
                 throw new InvalidOperationException($"row {row} of {ai} holds {arch.ids[row]}");
+            if (arch.u8(FLAG)[row] != 0)
+                throw new InvalidOperationException($"entity {eid} is alive and flagged for deletion");
         }
         foreach (var arch in archetypes)
         {
@@ -822,10 +1002,6 @@ public sealed class ECS
             }
         }
     }
-
-    /// <summary>Forget the ids destroyed so far (called once a tick, after the
-    /// systems that care have read them).</summary>
-    public void clear_destroyed() => destroyed.Clear();
 
     // `_stamp` is scratch for systems that need a per-tick visited set.
     public int[] stamps(int size)

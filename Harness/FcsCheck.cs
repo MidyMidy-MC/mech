@@ -61,7 +61,7 @@ public static class FcsCheck
                           + $"{(DateTime.UtcNow - t0).TotalMilliseconds:0} ms");
         // the check owns the field: the range's own fixtures are targets too, and a
         // crew that picked one of them up would be measured against the wrong hull
-        foreach (int id in world.units()) world.ecs.destroy(id);
+        foreach (int id in world.units()) world.ecs.delete_now(id);
         // a flat stretch of the range, far from its own fixtures
         var (sx, sz) = FlatSpot(world);
         Console.WriteLine($"firing line at ({sx:0}, {sz:0}), ground {world.terrain.height_at(sx, sz):0.0} m\n");
@@ -184,12 +184,13 @@ public static class FcsCheck
         {
             if (id == keepA || id == keepB) continue;
             if (e.uv("etype")[id] == Defs.ETYPE_BASE) continue;
-            e.destroy(id);
+            e.delete_now(id);
         }
     }
 
-    /// <summary>Is this id still the hull it was, and not the wreck its id was handed
-    /// to?  An id is an address, not an identity - the archetype is the identity.</summary>
+    /// <summary>Is this id still a hull: alive, and in an archetype that carries
+    /// `unit`?  A hull that dies is gone, and the check wants to know that the id never
+    /// comes back as something else.</summary>
     private static bool IsHull(ECS e, int id)
     {
         var a = e.arch_of(id);
@@ -262,10 +263,10 @@ public static class FcsCheck
         var e = world.ecs;
         const float range = 800f;
         int punch = PunchArm(arms);
-        int shooter = world.spawn_unit(Defs.ETYPE_MECH, Defs.FACTION_RED, sx, sz, -1,
+        int shooter = Check.Unit(world, Defs.ETYPE_MECH, Defs.FACTION_RED, sx, sz, -1,
                                        weapons: arms, extra: new[] { AiTags.ENGAGE }, crew: true);
         Check.aim_east(world, shooter);
-        int target = world.spawn_unit(Defs.ETYPE_APC, Defs.FACTION_BLUE, sx + range, sz, -1,
+        int target = Check.Unit(world, Defs.ETYPE_APC, Defs.FACTION_BLUE, sx + range, sz, -1,
                                       crew: false);
         int[] rounds = new int[2];
         for (int tick = 0; tick < (int)(12f / DT); tick++)
@@ -274,7 +275,7 @@ public static class FcsCheck
             if (!IsHull(e, shooter)) break;
             if (!IsHull(e, target))
             {
-                target = world.spawn_unit(Defs.ETYPE_APC, Defs.FACTION_BLUE, sx + range, sz,
+                target = Check.Unit(world, Defs.ETYPE_APC, Defs.FACTION_BLUE, sx + range, sz,
                                           -1, crew: false);
             }
             e.fv("pos").set3(target, sx + range, world.terrain.height_at(sx + range, sz), sz);
@@ -289,8 +290,8 @@ public static class FcsCheck
             }
             world.events.Clear();
         }
-        e.destroy(shooter);
-        if (IsHull(e, target)) e.destroy(target);
+        e.delete_now(shooter);
+        if (IsHull(e, target)) e.delete_now(target);
         var wd = Defs.WEAPONS[arms[punch]];
         // a round that spends longer than the hand-off between shots leaves the sight
         // to the other arm; a beam rider holds it on purpose (the sight guides it)
@@ -330,11 +331,11 @@ public static class FcsCheck
         const float range = 900f, v = 12f, radius = 60f;
         float w = v / radius;
         want = v * v / radius;
-        int shooter = world.spawn_unit(Defs.ETYPE_MECH, Defs.FACTION_RED, sx, sz, -1,
+        int shooter = Check.Unit(world, Defs.ETYPE_MECH, Defs.FACTION_RED, sx, sz, -1,
                                        weapons: new[] { Defs.WID_AC30, Defs.WID_NONE },
                                        extra: new[] { AiTags.ENGAGE }, crew: true);
         Check.aim_east(world, shooter);
-        int target = world.spawn_unit(Defs.ETYPE_APC, Defs.FACTION_BLUE, sx + range, sz, -1,
+        int target = Check.Unit(world, Defs.ETYPE_APC, Defs.FACTION_BLUE, sx + range, sz, -1,
                                       crew: false);
         float t = 0f;
         for (int tick = 0; tick < (int)(5f / DT); tick++)
@@ -354,8 +355,8 @@ public static class FcsCheck
         float age = e.fv("ai_tacc").get(shooter, 4);
         float ax = e.fv("ai_tacc").get(shooter, 0), az = e.fv("ai_tacc").get(shooter, 1);
         float pull = age <= CrewColumns.ACCEL_STALE ? MathF.Sqrt(ax * ax + az * az) : 0f;
-        e.destroy(shooter);
-        if (IsHull(e, target)) e.destroy(target);
+        e.delete_now(shooter);
+        if (IsHull(e, target)) e.delete_now(target);
         return pull;
     }
 
@@ -379,11 +380,11 @@ public static class FcsCheck
         const float speed = 0f;
         const float shotAt = 2.5f;      // s of clear shooting before the screen
         const float window = 8f;
-        int shooter = world.spawn_unit(Defs.ETYPE_MECH, Defs.FACTION_RED, sx, sz, -1,
+        int shooter = Check.Unit(world, Defs.ETYPE_MECH, Defs.FACTION_RED, sx, sz, -1,
                                        weapons: new[] { Defs.WID_AC30, Defs.WID_NONE },
                                        extra: new[] { AiTags.ENGAGE }, crew: true);
         Check.aim_east(world, shooter);
-        int target = world.spawn_unit(Defs.ETYPE_APC, Defs.FACTION_BLUE, sx + range, sz, -1,
+        int target = Check.Unit(world, Defs.ETYPE_APC, Defs.FACTION_BLUE, sx + range, sz, -1,
                                       crew: false);
         // a hull of its own health would die of the clear phase and take the
         // measurement with it: the row is about the screen, so what it hides is a
@@ -435,8 +436,8 @@ public static class FcsCheck
                 else after++;
             }
         }
-        e.destroy(shooter);
-        if (IsHull(e, target)) e.destroy(target);
+        e.delete_now(shooter);
+        if (IsHull(e, target)) e.delete_now(target);
         return (before, memory, during, after, hpBefore);
     }
 
@@ -445,7 +446,7 @@ public static class FcsCheck
     private static void Puff(World world, Vec3 at)
     {
         var e = world.ecs;
-        int cid = e.create(Components.CANISTER_COMPS);
+        int cid = e.create_now(Components.CANISTER_COMPS);
         e.fv("pos").set3(cid, at.x, at.y, at.z);
         e.fv("vel").set3(cid, 0f, 0f, 0f);
         e.fv("smoke_t")[cid] = DT;                       // bursts on the next tick
@@ -462,11 +463,11 @@ public static class FcsCheck
         World world, float sx, float sz, in Chassis s)
     {
         var e = world.ecs;
-        int shooter = world.spawn_unit(s.Shooter, Defs.FACTION_RED, sx, sz, -1,
+        int shooter = Check.Unit(world, s.Shooter, Defs.FACTION_RED, sx, sz, -1,
                                        weapons: s.Arms, extra: new[] { AiTags.ENGAGE },
                                        crew: true);
         Check.aim_east(world, shooter);
-        int target = world.spawn_unit(s.Target, Defs.FACTION_BLUE, sx + s.Range, sz, -1,
+        int target = Check.Unit(world, s.Target, Defs.FACTION_BLUE, sx + s.Range, sz, -1,
                                       crew: false);
         float hp0 = e.fv("hp")[target];
         var seen = new HashSet<int>();
@@ -510,11 +511,11 @@ public static class FcsCheck
             }
             world.events.Clear();
         }
-        // a hull that is gone took everything it had (its id belongs to the wreck)
+        // a hull that is gone took everything it had
         killed |= !IsHull(e, target);
         float hurt = killed ? hp0 : MathF.Max(0f, hp0 - e.fv("hp")[target]);
-        e.destroy(shooter);
-        if (IsHull(e, target)) e.destroy(target);
+        e.delete_now(shooter);
+        if (IsHull(e, target)) e.delete_now(target);
         return (rounds, land.Count == 0 ? float.NaN : land.Min(), hurt, killed);
     }
 
@@ -526,21 +527,21 @@ public static class FcsCheck
         // same pair of arms either way so the two halves differ in nothing but the
         // fire control
         int[] arms = { s.Weapon, Defs.WID_AC30 };
-        int shooter = world.spawn_unit(Defs.ETYPE_MECH, Defs.FACTION_RED, sx, sz, -1,
+        int shooter = Check.Unit(world, Defs.ETYPE_MECH, Defs.FACTION_RED, sx, sz, -1,
                                        weapons: arms,
                                        extra: pilot ? null : new[] { AiTags.ENGAGE },
                                        crew: !pilot);
         if (!pilot) Check.aim_east(world, shooter);
         // the target: a hull that is *driven* by this harness, so its path is known
-        int target = world.spawn_unit(s.Target, Defs.FACTION_BLUE, sx + s.Range, sz, -1,
+        int target = Check.Unit(world, s.Target, Defs.FACTION_BLUE, sx + s.Range, sz, -1,
                                       crew: false);
         Player? pl = null;
         if (pilot)
         {
             // `add_player` builds and spawns this pilot's machine itself; it is the
             // shooter, so the crew hull above is not wanted
-            e.destroy(shooter);
-            pl = world.add_player("FCS");
+            e.delete_now(shooter);
+            pl = Check.Pilot(world, "FCS");
             shooter = pl.mech;
             e.fv("pos").set3(shooter, sx, world.terrain.height_at(sx, sz), sz);
             e.fv("vel").set3(shooter, 0f, 0f, 0f);
@@ -568,8 +569,8 @@ public static class FcsCheck
             // would be measured against the wrong hull
             Sweep(world, shooter, target);
             // a target that has been destroyed stops the scenario.  The archetype is
-            // the test rather than `is_alive`: the hull's id is recycled by the wreck
-            // it leaves, and a wreck is alive with no `vel` to script
+            // the test rather than `is_alive` alone: a wreck carries no `vel` to
+            // script
             if (!IsHull(e, target)) { killed = true; break; }
             // script the target: a straight crossing at `Speed`, whatever the world does
             var tp = e.fv("pos");
@@ -603,8 +604,8 @@ public static class FcsCheck
                                  s.Speed, AimHeight(s.Target)));
         }
         if (pl is not null) world.remove_player(pl.pid);
-        e.destroy(shooter);
-        e.destroy(target);
+        e.delete_now(shooter);
+        e.delete_now(target);
         if (misses.Count == 0) return new ShotResult(float.NaN, false, 0);
         misses.Sort();
         return new ShotResult(misses[misses.Count / 2], killed, misses.Count);
